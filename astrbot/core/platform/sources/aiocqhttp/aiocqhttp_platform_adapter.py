@@ -4,11 +4,11 @@ import itertools
 import logging
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Awaitable
 from typing import Any, cast
 
 from aiocqhttp import CQHttp, Event
-from aiocqhttp.exceptions import ActionFailed
 from quart import websocket
 
 from astrbot.api import logger
@@ -26,6 +26,9 @@ from astrbot.core.platform.astr_message_event import MessageSesion
 from ...register import register_platform_adapter
 from .aiocqhttp_message_event import *
 from .aiocqhttp_message_event import AiocqhttpMessageEvent
+
+_GROUP_FILE_REPORT_WINDOW_SECONDS = 3
+_MAX_TRACKED_GROUP_FILE_REPORTS = 1024
 
 
 class _SafeCQHttp(CQHttp):
@@ -61,6 +64,9 @@ class AiocqhttpAdapter(Platform):
         self.settings = platform_settings
         self.host = platform_config["ws_reverse_host"]
         self.port = platform_config["ws_reverse_port"]
+        self._group_file_reports: OrderedDict[
+            tuple[str, str, str, str, str], tuple[int, str]
+        ] = OrderedDict()
 
         self.metadata = PlatformMetadata(
             name="aiocqhttp",
@@ -139,6 +145,7 @@ class AiocqhttpAdapter(Platform):
             event=None,  # 这里不需要 event，因为是通过 session 发送的
             is_group=is_group,
             session_id=session_id,
+            file_callback_api_base=self.config.get("file_callback_api_base"),
         )
         await super().send_by_session(session, message_chain)
 
@@ -210,7 +217,101 @@ class AiocqhttpAdapter(Platform):
             if event["sub_type"] == "poke" and "target_id" in event:
                 abm.message.append(Poke(id=str(event["target_id"])))
 
+        notice_type = event.get("notice_type")
+        file_data = event.get("file")
+        if isinstance(file_data, dict) and (
+            notice_type == "offline_file"
+            or (notice_type == "group_upload" and event.get("group_id"))
+        ):
+            attachment = await self._resolve_file(file_data, event)
+            if attachment:
+                abm.message.append(attachment)
+
         return abm
+
+    async def _resolve_file(
+        self, data: dict, event: Event, *, deduplicate: bool = True
+    ) -> File | None:
+        name = data.get("file_name") or data.get("name") or data.get("file") or "file"
+        url = data.get("url")
+        # OneBot implementations use different identifiers for the same file.
+        file_id = data.get("file_id") or data.get("path") or data.get("id")
+        is_group = event.get("group_id") and (
+            event.get("message_type") == "group"
+            or event.get("notice_type") == "group_upload"
+        )
+        busid = data.get("busid")
+        if is_group and busid not in (None, ""):
+            try:
+                busid = int(busid)
+            except (TypeError, ValueError, OverflowError):
+                pass
+        if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+            if not file_id or event.get("notice_type") == "offline_file":
+                logger.warning(
+                    "[aiocqhttp] File event has no usable download reference"
+                )
+                return None
+
+            params = {"file_id": file_id}
+            if event.get("self_id"):
+                params["self_id"] = event.self_id
+            if is_group:
+                action = "get_group_file_url"
+                params["group_id"] = event.group_id
+                if busid not in (None, ""):
+                    params["busid"] = busid
+            else:
+                action = "get_private_file_url"
+
+            try:
+                result = await self.bot.call_action(action=action, **params)
+            except Exception as exc:
+                logger.warning("[aiocqhttp] %s failed (%s)", action, type(exc).__name__)
+                return None
+
+            url = result.get("url") if isinstance(result, dict) else None
+            if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+                logger.warning("[aiocqhttp] %s returned no HTTP download URL", action)
+                return None
+            name = (
+                result.get("file_name")
+                or result.get("name")
+                or data.get("name")
+                or data.get("file")
+                or name
+            )
+
+        # go-cqhttp can report the same upload both as a notice and a file-only message.
+        timestamp = event.get("time")
+        if (
+            deduplicate
+            and is_group
+            and file_id
+            and busid is not None
+            and isinstance(timestamp, int)
+        ):
+            key = (
+                str(event.self_id),
+                str(event.group_id),
+                str(event.user_id),
+                str(file_id),
+                str(busid),
+            )
+            report = str(event["post_type"])
+            previous = self._group_file_reports.get(key)
+            if (
+                previous
+                and previous[1] != report
+                and abs(previous[0] - timestamp) <= _GROUP_FILE_REPORT_WINDOW_SECONDS
+            ):
+                return None
+            self._group_file_reports[key] = (timestamp, report)
+            self._group_file_reports.move_to_end(key)
+            if len(self._group_file_reports) > _MAX_TRACKED_GROUP_FILE_REPORTS:
+                self._group_file_reports.popitem(last=False)
+
+        return File(name=name, url=url)
 
     async def _convert_handle_message_event(
         self,
@@ -270,79 +371,14 @@ class AiocqhttpAdapter(Platform):
 
             elif t == "file":
                 for m in m_group:
-                    if m["data"].get("url") and m["data"].get("url").startswith("http"):
-                        # Lagrange
-                        logger.info("guessing lagrange")
-                        # 检查多个可能的文件名字段
-                        file_name = (
-                            m["data"].get("file_name", "")
-                            or m["data"].get("name", "")
-                            or m["data"].get("file", "")
-                            or "file"
+                    if isinstance(data := m.get("data"), dict):
+                        attachment = await self._resolve_file(
+                            data,
+                            event,
+                            deduplicate=get_reply and len(event.message) == 1,
                         )
-                        abm.message.append(File(name=file_name, url=m["data"]["url"]))
-                    else:
-                        try:
-                            file_data = m["data"]
-                            # NapCat uses "file_id", go-cqhttp uses "path", and some
-                            # other OneBot v11 implementations use "id".
-                            file_id = (
-                                file_data.get("file_id")
-                                or file_data.get("path")
-                                or file_data.get("id")
-                            )
-                            if not file_id:
-                                logger.error(
-                                    f"Failed to get file: missing file identifier in segment data: {file_data}"
-                                )
-                                continue
-                            ret = None
-                            if abm.type == MessageType.GROUP_MESSAGE:
-                                params = {
-                                    "file_id": file_id,
-                                    "group_id": event.group_id,
-                                    **routing_params,
-                                }
-                                # go-cqhttp requires busid for group files and sends
-                                # it as a string in the segment, so normalize it to int.
-                                busid = file_data.get("busid")
-                                if busid not in (None, ""):
-                                    try:
-                                        busid = int(busid)
-                                    except (TypeError, ValueError):
-                                        pass
-                                    params["busid"] = busid
-                                ret = await self.bot.call_action(
-                                    action="get_group_file_url",
-                                    **params,
-                                )
-                            elif abm.type == MessageType.FRIEND_MESSAGE:
-                                ret = await self.bot.call_action(
-                                    action="get_private_file_url",
-                                    file_id=file_id,
-                                    **routing_params,
-                                )
-                            if ret and "url" in ret:
-                                file_url = ret["url"]  # https
-                                # Prefer the API response name, then the segment
-                                # fields (go-cqhttp provides the name in "name").
-                                file_name = (
-                                    ret.get("file_name", "")
-                                    or ret.get("name", "")
-                                    or file_data.get("name", "")
-                                    or file_data.get("file", "")
-                                    or file_data.get("file_name", "")
-                                    or "file"
-                                )
-                                a = File(name=file_name, url=file_url)
-                                abm.message.append(a)
-                            else:
-                                logger.error(f"获取文件失败: {ret}")
-
-                        except ActionFailed as e:
-                            logger.error(f"获取文件失败: {e}，此消息段将被忽略。")
-                        except BaseException as e:
-                            logger.error(f"获取文件失败: {e}，此消息段将被忽略。")
+                        if attachment:
+                            abm.message.append(attachment)
 
             elif t == "reply":
                 for m in m_group:
@@ -565,6 +601,7 @@ class AiocqhttpAdapter(Platform):
             platform_meta=self.meta(),
             session_id=message.session_id,
             bot=self.bot,
+            file_callback_api_base=self.config.get("file_callback_api_base"),
         )
 
     async def handle_msg(self, message: AstrBotMessage) -> None:

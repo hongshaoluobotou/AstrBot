@@ -1,8 +1,11 @@
 import asyncio
 import re
 from collections.abc import AsyncGenerator
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 from aiocqhttp import CQHttp, Event
+from aiocqhttp.exceptions import ActionFailed
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain
@@ -30,9 +33,11 @@ class AiocqhttpMessageEvent(AstrMessageEvent):
         platform_meta,
         session_id,
         bot: CQHttp,
+        file_callback_api_base: str | None = None,
     ) -> None:
         super().__init__(message_str, message_obj, platform_meta, session_id)
         self.bot = bot
+        self.file_callback_api_base = file_callback_api_base
 
     @staticmethod
     async def _from_segment_to_dict(segment: BaseMessageComponent) -> dict:
@@ -51,11 +56,9 @@ class AiocqhttpMessageEvent(AstrMessageEvent):
             d = await segment.to_dict()
             file_val = d.get("data", {}).get("file", "")
             if file_val:
-                import pathlib
-
                 try:
                     # 使用 pathlib 处理路径，能更好地处理 Windows/Linux 差异
-                    path_obj = pathlib.Path(file_val)
+                    path_obj = Path(file_val)
                     # 如果是绝对路径且不包含协议头 (://)，则转换为标准的 file: URI
                     if path_obj.is_absolute() and "://" not in file_val:
                         d["data"]["file"] = path_obj.as_uri()
@@ -149,6 +152,53 @@ class AiocqhttpMessageEvent(AstrMessageEvent):
                 f"无法发送消息：缺少有效的数字 session_id({session_id}) 或 event({event})",
             )
 
+    @staticmethod
+    async def _upload_go_cqhttp_file(
+        bot: CQHttp,
+        segment: File,
+        *,
+        target: str | int | None,
+        is_group: bool,
+        routing_params: dict,
+        callback_api_base: str | None,
+    ) -> None:
+        if not str(target).isdecimal():
+            raise ValueError("go-cqhttp file upload requires a numeric target ID")
+
+        serialized = (
+            await segment.to_dict(callback_api_base=callback_api_base)
+            if callback_api_base
+            else await segment.to_dict()
+        )
+        payload = serialized["data"]
+        source = payload["file"]
+        if not source:
+            raise FileNotFoundError("No source available for file upload")
+
+        name = payload["name"]
+        file = source
+        if source.startswith(("http://", "https://")):
+            if not name and segment.url:
+                name = Path(unquote(urlsplit(source).path)).name
+            # The callback token is single-use, so fetch it with one download thread.
+            cache = await bot.call_action(
+                "download_file", url=source, thread_count=1, **routing_params
+            )
+            file = cache.get("file") if isinstance(cache, dict) else None
+            if not isinstance(file, str) or not file:
+                raise RuntimeError("go-cqhttp did not return a cached file path")
+        elif not name:
+            name = Path(source).name
+
+        target_key = "group_id" if is_group else "user_id"
+        await bot.call_action(
+            "upload_group_file" if is_group else "upload_private_file",
+            **{target_key: int(str(target))},
+            file=file,
+            name=name or "file",
+            **routing_params,
+        )
+
     @classmethod
     async def send_message(
         cls,
@@ -157,16 +207,17 @@ class AiocqhttpMessageEvent(AstrMessageEvent):
         event: Event | None = None,
         is_group: bool = False,
         session_id: str | None = None,
+        file_callback_api_base: str | None = None,
     ) -> None:
-        """发送消息至 QQ 协议端（aiocqhttp）。
+        """Send a message chain through the OneBot implementation.
 
         Args:
-            bot (CQHttp): aiocqhttp 机器人实例
-            message_chain (MessageChain): 要发送的消息链
-            event (Event | None, optional): aiocqhttp 事件对象.
-            is_group (bool, optional): 是否为群消息.
-            session_id (str | None, optional): 会话 ID（群号或 QQ 号
-
+            bot: Client for calling OneBot actions.
+            message_chain: Message chain to send.
+            event: Source event for routing replies to the originating account.
+            is_group: Whether the target session is a group.
+            session_id: Target session ID (group number or QQ number).
+            file_callback_api_base: Base URL reachable by go-cqhttp for local files.
         """
         # 转发消息、文件消息不能和普通消息混在一起发送
         send_one_by_one = any(
@@ -178,6 +229,11 @@ class AiocqhttpMessageEvent(AstrMessageEvent):
                 return
             await cls._dispatch_send(bot, event, is_group, session_id, ret)
             return
+
+        routing_params = {}
+        if isinstance(event, Event) and event.get("self_id"):
+            routing_params["self_id"] = event.self_id
+        use_upload_api = None
         for seg in message_chain.chain:
             if isinstance(seg, Node | Nodes):
                 # 合并转发消息
@@ -198,6 +254,31 @@ class AiocqhttpMessageEvent(AstrMessageEvent):
                         payload["self_id"] = event["self_id"]
                     await bot.call_action("send_private_forward_msg", **payload)
             elif isinstance(seg, File):
+                if use_upload_api is None:
+                    try:
+                        version = await bot.call_action(
+                            "get_version_info", **routing_params
+                        )
+                    except ActionFailed:
+                        version = None
+                    use_upload_api = isinstance(version, dict) and str(
+                        version.get("app_name", "")
+                    ).lower().startswith("go-cqhttp")
+                if use_upload_api:
+                    target = session_id
+                    if (not target or not target.isdecimal()) and isinstance(
+                        event, Event
+                    ):
+                        target = event.get("group_id" if is_group else "user_id")
+                    await cls._upload_go_cqhttp_file(
+                        bot,
+                        seg,
+                        target=target,
+                        is_group=is_group,
+                        routing_params=routing_params,
+                        callback_api_base=file_callback_api_base,
+                    )
+                    continue
                 d = await cls._from_segment_to_dict(seg)
                 await cls._dispatch_send(bot, event, is_group, session_id, [d])
             else:
@@ -220,6 +301,7 @@ class AiocqhttpMessageEvent(AstrMessageEvent):
             event=event,  # 不强制要求一定是 Event
             is_group=is_group,
             session_id=session_id,
+            file_callback_api_base=self.file_callback_api_base,
         )
         await super().send(message)
 

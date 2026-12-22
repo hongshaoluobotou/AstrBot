@@ -40,6 +40,11 @@ Notes:
 1. The implementation must support `Reverse WebSocket`, with AstrBot acting as the server and the implementation client as the client.
 2. The reverse WebSocket URL is `ws(s)://<your-host>:6199/ws`.
 
+### File transfers with go-cqhttp
+
+- Set go-cqhttp's `message.post-format` to `array`. AstrBot receives group files from file segments or `group_upload` notices. When go-cqhttp reports the same upload both ways, AstrBot attaches the file once. Receiving private offline files requires the implementation to emit `offline_file` notices.
+- AstrBot sends group and private files through `upload_group_file` and `upload_private_file`, respectively. go-cqhttp downloads HTTP(S) files to its own cache before uploading them. When the processes cannot share local file paths, set the OneBot v11 adapter's `file_callback_api_base` to an AstrBot WebUI base URL reachable by go-cqhttp. An empty setting uses the global `callback_api_base`.
+
 ## 3. Verify
 
 Go to `Data & Logs` -> `Logs` in the AstrBot WebUI. If a blue log appears saying `aiocqhttp(OneBot v11) adapter connected.`, the connection is successful.

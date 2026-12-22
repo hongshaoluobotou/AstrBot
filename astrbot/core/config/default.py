@@ -370,6 +370,7 @@ CONFIG_METADATA_2 = {
                         "ws_reverse_host": "0.0.0.0",
                         "ws_reverse_port": 6199,
                         "ws_reverse_token": "",
+                        "file_callback_api_base": "",
                     },
                     "飞书（Lark）": {
                         "id": "lark",
@@ -963,6 +964,11 @@ CONFIG_METADATA_2 = {
                         "type": "string",
                         "hint": "反向 Websocket Token。未设置则不启用 Token 验证。",
                         "secret": True,
+                    },
+                    "file_callback_api_base": {
+                        "description": "go-cqhttp 文件回调地址",
+                        "type": "string",
+                        "hint": "填写 go-cqhttp 可访问的 AstrBot WebUI 基础地址。留空时使用全局回调地址。",
                     },
                     "wecom_ai_bot_name": {
                         "description": "企业微信智能机器人的名字",

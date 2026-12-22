@@ -1090,12 +1090,22 @@ class File(BaseMessageComponent):
 
         return f"{callback_host}/api/file/{token}"
 
-    async def to_dict(self):
-        """需要和 toDict 区分开，toDict 是同步方法"""
+    async def to_dict(self, *, callback_api_base: str | None = None) -> dict:
+        """Serialize the file for a platform adapter.
+
+        Args:
+            callback_api_base: Adapter-specific base URL for serving local files.
+
+        Returns:
+            A file segment carrying a URL or a local path.
+        """
         url_or_path = await self.get_file(allow_return_url=True)
         if url_or_path.startswith("http"):
             payload_file = url_or_path
-        elif callback_host := astrbot_config.get("callback_api_base"):
+        elif url_or_path and (
+            callback_host := callback_api_base
+            or astrbot_config.get("callback_api_base")
+        ):
             callback_host = str(callback_host).removesuffix("/")
             token = await file_token_service.register_file(url_or_path)
             payload_file = f"{callback_host}/api/file/{token}"

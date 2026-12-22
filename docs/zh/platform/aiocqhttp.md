@@ -40,6 +40,11 @@ AstrBot 支持接入所有适配了 OneBotv11 反向 Websockets（AstrBot 做服
 1. 协议实现端需要支持 `反向 WebSocket` 实现，及 AstrBot 端作为服务端，实现端作为客户端。
 2. `反向 WebSocket` 的 URL 为 `ws(s)://<your-host>:6199/ws`。
 
+### go-cqhttp 文件收发
+
+- 将 go-cqhttp 的 `message.post-format` 设为 `array`。AstrBot 可从文件消息段或 `group_upload` 通知收到群附件。同一次上传同时通过这两种形式上报时，附件只处理一次。私聊离线文件依赖协议端上报 `offline_file` 通知。
+- 发送群文件或私聊文件时，AstrBot 分别调用 `upload_group_file` 和 `upload_private_file`。HTTP(S) 文件先由 go-cqhttp 下载到它的本地缓存。两个进程无法共用本地文件路径时，将 OneBot v11 机器人的「go-cqhttp 文件回调地址」设为 go-cqhttp 可访问的 AstrBot WebUI 基础地址。留空时使用全局 `callback_api_base`。
+
 ## 3. 验证
 
 前往 AstrBot WebUI 的 `数据与日志` -> `日志`，如果出现 ` aiocqhttp(OneBot v11) 适配器已连接。` 蓝色的日志，说明连接成功。如果没有，若干秒后出现` aiocqhttp 适配器已被关闭` 则为连接超时（失败），请检查配置是否正确。
